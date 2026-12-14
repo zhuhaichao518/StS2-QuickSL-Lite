@@ -1,0 +1,12 @@
+{
+  "id": "QuickSLLite",
+  "name": "快速 SL · Quick SL Lite",
+  "author": "zhuhaichao518",
+  "description": "单人局长按 R 两秒或在暂停菜单选择「快速读档」。Hold R for two seconds or use Quick Reload in the pause menu.",
+  "version": "1.0.0",
+  "min_game_version": "0.115.0",
+  "has_pck": false,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": false
+}
