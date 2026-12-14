@@ -18,13 +18,17 @@ namespace QuickSLLite;
 [ModInitializer(nameof(Initialize))]
 public static class Reload
 {
-    private const ulong HoldMs = 2000;
+    private enum Mode { Latest, Turn, Previous, Next }
+    private static Mode held;
+    private static ulong HoldMs => held switch { Mode.Latest => 2000, Mode.Turn => 800, _ => 1500 };
     private static bool busy, wasDown;
     private static ulong? pressedAt;
     private static ProgressBar? meter;
 
     public static void Initialize()
     {
+        RunManager.Instance.RunStarted += Checkpoints.Track;
+        TurnReplay.Init();
         var tree = (SceneTree)Engine.GetMainLoop();
         tree.NodeAdded += node =>
         {
@@ -36,7 +40,7 @@ public static class Reload
         GD.Print("[QuickSLLite] Ready");
     }
 
-    private static bool SinglePlayer() =>
+    internal static bool SinglePlayer() =>
         RunManager.Instance is { IsInProgress: true, ShouldSave: true,
             NetService.Type: NetGameType.Singleplayer };
 
@@ -56,14 +60,18 @@ public static class Reload
 
     private static void CheckKey()
     {
-        bool down = Input.IsKeyPressed(Key.R);
+        Mode? mode = Input.IsKeyPressed(Key.R) ? Mode.Latest :
+            Input.IsKeyPressed(Key.F4) ? Mode.Turn :
+            Input.IsKeyPressed(Key.F8) ? Mode.Previous :
+            Input.IsKeyPressed(Key.F9) ? Mode.Next : null;
+        bool down = mode.HasValue;
         bool fresh = down && !wasDown;
         wasDown = down;
         if (!fresh && pressedAt == null) return;
         if (!down || Input.IsKeyPressed(Key.Ctrl) || Input.IsKeyPressed(Key.Alt) ||
             Input.IsKeyPressed(Key.Meta) || Input.IsKeyPressed(Key.Shift) ||
             NGame.Instance?.GetViewport().GuiGetFocusOwner() is LineEdit or TextEdit ||
-            (fresh && !Available()))
+            (!fresh && mode != held) || (fresh && !Allowed(mode!.Value)))
         {
             CancelHold();
             return;
@@ -71,7 +79,7 @@ public static class Reload
         ulong now = Time.GetTicksMsec();
         if (fresh)
         {
-            pressedAt = now;
+            held = mode!.Value; pressedAt = now;
             if (!GodotObject.IsInstanceValid(meter))
             {
                 meter = new ProgressBar
@@ -81,7 +89,7 @@ public static class Reload
                 };
                 NGame.Instance!.AddChild(meter);
             }
-            meter!.Show();
+            meter!.MaxValue = HoldMs; meter.Show();
         }
         if (!GodotObject.IsInstanceValid(meter) || !SinglePlayer() ||
             RunManager.Instance.IsChangingRooms || busy)
@@ -97,13 +105,24 @@ public static class Reload
         if (elapsed >= HoldMs)
         {
             CancelHold();
-            Request();
+            Request(held);
         }
     }
 
     private static void AddButton(NPauseMenu menu)
     {
         if (!SinglePlayer()) return;
+        Add(menu, Mode.Latest, "QuickSLReload", "快速读档", "快速讀檔", "Quick Reload");
+        if (TurnReplay.Ready)
+            Add(menu, Mode.Turn, "QuickSLTurn", "重打本回合", "重打本回合", "Restart Turn");
+        if (Checkpoints.CanMove(-1))
+            Add(menu, Mode.Previous, "QuickSLPrevious", "上一存档", "上一存檔", "Previous Save");
+        if (Checkpoints.CanMove(1))
+            Add(menu, Mode.Next, "QuickSLNext", "下一存档", "下一存檔", "Next Save");
+    }
+
+    private static void Add(NPauseMenu menu, Mode mode, string name, string zhs, string zht, string eng)
+    {
         NPauseMenuButton? button = null;
         try
         {
@@ -112,18 +131,18 @@ public static class Reload
             var giveUp = parent.GetNode<NPauseMenuButton>("GiveUp");
             // Copy the visuals without inheriting the settings action.
             button = (NPauseMenuButton)settings.Duplicate((int)Node.DuplicateFlags.Scripts);
-            button.Name = "QuickSLReload";
+            button.Name = name;
             var image = button.GetNode<TextureRect>("ButtonImage");
             if (image.Material != null) image.Material = (Material)image.Material.Duplicate();
             parent.AddChild(button);
             parent.MoveChild(button, giveUp.GetIndex());
             string text = SaveManager.Instance.SettingsSave.Language switch
             {
-                "zhs" => "快速读档", "zht" => "快速讀檔", _ => "Quick Reload"
+                "zhs" => zhs, "zht" => zht, _ => eng
             };
             button.GetNode<MegaLabel>("Label").SetTextAutoSize(text);
             button.Connect(NClickableControl.SignalName.Released,
-                Callable.From<NButton>(_ => { if (giveUp.IsEnabled) Request(); }));
+                Callable.From<NButton>(_ => { if (giveUp.IsEnabled) Request(mode); }));
             button.Enable();
             var previous = parent.GetChild<Control>(button.GetIndex() - 1);
             button.FocusNeighborTop = previous.GetPath();
@@ -138,12 +157,22 @@ public static class Reload
         }
     }
 
-    private static void Request()
+    private static bool Allowed(Mode mode) => Available() &&
+        MegaCrit.Sts2.Core.Nodes.CommonUi.NModalContainer.Instance?.OpenModal == null &&
+        mode switch
+        {
+            Mode.Turn => TurnReplay.Ready,
+            Mode.Previous => Checkpoints.CanMove(-1),
+            Mode.Next => Checkpoints.CanMove(1),
+            _ => true
+        };
+
+    private static void Request(Mode mode)
     {
-        if (Available()) TaskHelper.RunSafely(ReloadAsync());
+        if (Allowed(mode)) TaskHelper.RunSafely(ReloadAsync(mode));
     }
 
-    private static async Task ReloadAsync()
+    private static async Task ReloadAsync(Mode mode)
     {
         busy = true;
         CancelHold();
@@ -160,13 +189,26 @@ public static class Reload
                 GD.PrintErr("[QuickSLLite] No matching single-player checkpoint");
                 return;
             }
+            TurnReplay? replay = null;
+            if (mode == Mode.Turn)
+            {
+                replay = TurnReplay.Plan(save);
+                if (replay == null) return;
+            }
+            if (mode is Mode.Previous or Mode.Next)
+            {
+                var checkpoint = Checkpoints.Find(save, mode == Mode.Previous ? -1 : 1);
+                if (checkpoint == null) return;
+                save = checkpoint;
+            }
             var next = RunState.FromSerializable(save);
             leaving = true;
             NRunMusicController.Instance?.StopMusic();
             runs.CleanUp();
             await runs.SetUpSavedSingleplayer(next, save);
             game.ReactionContainer.InitializeNetworking(new NetSingleplayerGameService());
-            await game.LoadRun(next, save.PreFinishedRoom);
+            if (replay == null) await game.LoadRun(next, save.PreFinishedRoom);
+            else await replay.Play(() => game.LoadRun(next, save.PreFinishedRoom));
             GD.Print("[QuickSLLite] Reload complete");
         }
         catch (Exception ex)
